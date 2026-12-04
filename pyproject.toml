@@ -19,6 +19,8 @@ dependencies = [
 [project.scripts]
 leafcutter-ds = 'leafcutter.__main__:leafcutter_ds'
 leafcutter-cluster = 'leafcutter.__main__:leafcutter_cluster'
+leafcutter-lr-junctions = 'leafcutter.__main__:leafcutter_lr_junctions'
+leafcutter-lr-subisoforms = 'leafcutter.__main__:leafcutter_lr_subisoforms'
 leafcutter-bayes = 'leafcutter.__main__:leafcutter_bayes'
 leafcutter-prepare-phenotype = 'leafcutter.__main__:leafcutter_prepare_phenotype'
 leafcutter-gtf-to-exons = 'leafcutter.__main__:leafcutter_gtf_to_exons'

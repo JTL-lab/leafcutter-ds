@@ -22,17 +22,17 @@ def pool_junc_reads(flist, options):
     checkchrom = options.checkchrom
     useStrand = options.strand
 
-	# Ensure rundir exists, or create it if its parent exists
-	if not os.path.isdir(rundir):
-		parent = os.path.dirname(rundir)
-		if os.path.isdir(parent):
-			os.makedirs(rundir)
-			sys.stderr.write(f"Created output directory: {rundir}\n")
-		else:
-			sys.exit(f"Error: Cannot create '{rundir}' because parent directory '{parent}' does not exist. "
-					 f"Please check your --rundir path and ensure the parent directory exists.")
+    # Ensure rundir exists, or create it if its parent exists
+    if not os.path.isdir(rundir):
+        parent = os.path.dirname(rundir)
+        if os.path.isdir(parent):
+            os.makedirs(rundir)
+            sys.stderr.write(f"Created output directory: {rundir}\n")
+        else:
+            sys.exit(f"Error: Cannot create '{rundir}' because parent directory '{parent}' does not exist. "
+                     f"Please check your --rundir path and ensure the parent directory exists.")
 
-	outFile = "%s/%s_pooled" % (rundir, outPrefix)
+    outFile = "%s/%s_pooled" % (rundir, outPrefix)
 
     chromLst = ["chr%d"%x for x in range(1,23)]+['chrX','chrY']+["%d"%x for x in range(1,23)]+['X','Y']
     by_chrom = {}

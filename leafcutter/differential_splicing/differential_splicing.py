@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 import torch
+import warnings
 from collections import defaultdict, OrderedDict
 from leafcutter.differential_splicing.dm_glm import dirichlet_multinomial_anova, SimpleGuide, CleverGuide
 from leafcutter.differential_splicing import bayes_glm
@@ -9,6 +10,46 @@ from tqdm import tqdm
 from multiprocessing import Pool # 33s to fit. 
 from functools import partial
 import pyro.distributions as dist
+
+
+def _resolve_dtype(dtype):
+    """Accept "float32"/"float64" (or a torch.dtype) and return a torch.dtype.
+    """
+    if isinstance(dtype, str):
+        resolved = getattr(torch, dtype, None)
+        if not isinstance(resolved, torch.dtype):
+            raise ValueError(
+                f"unknown dtype {dtype!r}; use 'float32' or 'float64'")
+        return resolved
+    return dtype
+
+def _silence_nan_loss_warning():
+    """Drop pyro's per-evaluation "Encountered NaN: loss" UserWarning.
+
+    Now tracked in `exit_status` with `fit_with_lbfgs`.
+    """
+    warnings.filterwarnings("ignore", message="Encountered NaN: loss",
+                            category=UserWarning)
+
+
+def _init_worker():
+    """Pool initializer: keep each worker single threaded.
+    
+    This is implemented at the module level because `spawn` and `forkserver` pickle 
+    the initializer and the closures aren't pickleable.
+    """
+    _silence_nan_loss_warning()
+    # Limit PyTorch threads
+    torch.set_num_threads(1)
+    # Also limit numpy/scikit-learn BLAS threads (BayesianRidge uses these)
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(1)
+    except ImportError:
+        import os
+        for var in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"]:
+            os.environ[var] = "1"
+
 
 #import concurrent.futures as cnc # not compatible with pyro
 #from pathos.multiprocessing import ProcessingPool as Pool # 24s
@@ -72,7 +113,21 @@ def _print_timing_summary(results):
         for status, count in counts.most_common():
             print(f"    {count:6d} ({count/len(statuses)*100:5.1f}%)  {status}")
 
-def task(inp, x, torch_types, kwargs, confounders = None, max_cluster_size=10, min_samples_per_intron=5, min_samples_per_group=4, min_coverage=0, min_unique_vals = 10):
+def task(inp, *args, **kwargs):
+    """Run one cluster, turning any exception into a per-cluster status.
+    
+    This makes it so a failing cluster in the same `pool.imap` doesn't take the 
+    rest of the pool with it.
+    """
+    try:
+        return _task(inp, *args, **kwargs)
+    except Exception as e:                                     # noqa: BLE001
+        clu = inp[0] if isinstance(inp, (tuple, list)) and inp else "?"
+        print(f"cluster {clu} failed: {type(e).__name__}: {e}", flush=True)
+        return [f"Failed: {type(e).__name__}: {e}"]
+
+
+def _task(inp, x, torch_types, kwargs, confounders = None, max_cluster_size=10, min_samples_per_intron=5, min_samples_per_group=4, min_coverage=0, min_unique_vals = 10):
 
     normalize = lambda g: g/g.sum()
 
@@ -175,7 +230,7 @@ def task(inp, x, torch_types, kwargs, confounders = None, max_cluster_size=10, m
         junc_results]
 
 
-def differential_splicing(counts, x, confounders = None, max_cluster_size=10, min_samples_per_intron=5, min_samples_per_group=4, min_coverage=0, min_unique_vals = 10, device = "cpu", timeit = False, num_cores = 1,  **kwargs):
+def differential_splicing(counts, x, confounders = None, max_cluster_size=10, min_samples_per_intron=5, min_samples_per_group=4, min_coverage=0, min_unique_vals = 10, device = "cpu", timeit = False, num_cores = 1,  dtype = "float64", **kwargs):
     '''Perform pairwise differential splicing analysis.
 
     counts: An [introns] x [samples] dataframe of counts. The rownames must be of the form chr:start:end:cluid. If the counts file comes from the leafcutter clustering code this should be the case already.
@@ -199,7 +254,7 @@ def differential_splicing(counts, x, confounders = None, max_cluster_size=10, mi
     junc_meta = junc_split.rename(columns = col_names)
     cluster_ids = junc_meta.cluster.unique()
 
-    torch_types = { "device" : device, "dtype" : torch.float } # would we ever want float64? 
+    torch_types = { "device" : device, "dtype" : _resolve_dtype(dtype) }
     
     cluster_time = 0
     fitting_time = 0
@@ -214,20 +269,13 @@ def differential_splicing(counts, x, confounders = None, max_cluster_size=10, mi
         for clu, grp in junc_meta.groupby('cluster', sort=False):
             yield (clu, np.array(counts.loc[grp.index,:]).transpose(), grp.index)
 
-    def _init_worker():
-        # Limit PyTorch threads
-        torch.set_num_threads(1)
-        # Also limit numpy/scikit-learn BLAS threads (BayesianRidge uses these)
-        try:
-            from threadpoolctl import threadpool_limits
-            threadpool_limits(1)
-        except ImportError:
-            import os
-            for var in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"]:
-                os.environ[var] = "1"
-
-    with Pool(processes=num_cores, initializer=_init_worker) as pool:
-        pool_results = list(pool.imap(task_task, _cluster_iter(), chunksize=max(1, len(cluster_ids) // (num_cores * 8))))
+    if num_cores == 1:
+        # Skip multiprocessing with 1 core to save some time.
+        _init_worker()
+        pool_results = [ task_task(t) for t in _cluster_iter() ]
+    else:
+        with Pool(processes=num_cores, initializer=_init_worker) as pool:
+            pool_results = list(pool.imap(task_task, _cluster_iter(), chunksize=1))
 
     status_df = pd.DataFrame({ "status" : [ g[0] for g in pool_results ]})
     status_df.index = cluster_ids
@@ -296,7 +344,7 @@ def task_junc(clu, cluster_counts, idx, x, torch_types, kwargs, confounders = No
     return ["Success", introns_to_use]
 
 
-def differential_splicing_junc(counts, x, confounders = None, min_samples_per_intron=5, min_samples_per_group=4, min_coverage=0, min_unique_vals = 10, device = "cpu", timeit = False, num_cores = 1, learn_conc_prior = False, learn_beta_scale_prior = True,  **kwargs):
+def differential_splicing_junc(counts, x, confounders = None, min_samples_per_intron=5, min_samples_per_group=4, min_coverage=0, min_unique_vals = 10, device = "cpu", timeit = False, num_cores = 1, learn_conc_prior = False, learn_beta_scale_prior = True,  dtype = "float64", **kwargs):
     '''Perform pairwise differential splicing analysis.
 
     counts: An [introns] x [samples] dataframe of counts. The rownames must be of the form chr:start:end:cluid. If the counts file comes from the leafcutter clustering code this should be the case already.
@@ -321,7 +369,8 @@ def differential_splicing_junc(counts, x, confounders = None, min_samples_per_in
     cluster_ids = junc_meta.cluster.unique()
     normalize = lambda g: g/g.sum()
     
-    torch_types = { "device" : device, "dtype" : torch.float } # would we ever want float64? 
+    _silence_nan_loss_warning()   # this path fits in-process, not in the Pool
+    torch_types = { "device" : device, "dtype" : _resolve_dtype(dtype) }
     
     cluster_time = 0
     fitting_time = 0
